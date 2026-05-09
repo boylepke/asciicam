@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<title>ASCII CAM</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=VT323&display=swap" rel="stylesheet">
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: #000d00; overflow-x: hidden; }
+  ::-webkit-scrollbar { width: 6px; background: #000d00; }
+  ::-webkit-scrollbar-thumb { background: #1a4d1a; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel">
+const { useState, useRef, useEffect, useCallback } = React;
+
+const ASCII_RAMP_DETAIL = "$@B%8&WM#*oahkbdpqwmZO0QLCJUYXzcvunxrjft/\\|()1{}[]?-_+~<>i!lI;:,\"^`'. ";
+const ASCII_RAMP_SIMPLE  = "@%#*+=-:. ";
+
+const CAPTURE_W = 640;
+const CAPTURE_H = 480;
+const CELL_W = 6;
+const CELL_H = 11;
+const COLS = Math.floor(CAPTURE_W / CELL_W);
+const ROWS = Math.floor(CAPTURE_H / CELL_H);
+
+const PALETTE = {
+  green: { fg: "#39ff14", glow: "#00ff41", bg: "#000d00", dim: "#1a4d1a" },
+  amber: { fg: "#ffb300", glow: "#ffcc44", bg: "#0d0800", dim: "#4d3300" },
+  cyan:  { fg: "#00e5ff", glow: "#00ffff", bg: "#00080d", dim: "#003340" },
+  white: { fg: "#e0e0e0", glow: "#ffffff", bg: "#080808", dim: "#444444" },
+};
+
+function pixelToChar(r, g, b, ramp) {
+  const brightness = 0.299 * r + 0.587 * g + 0.114 * b;
+  return ramp[Math.floor((brightness / 255) * (ramp.length - 1))];
+}
+
+function frameToAscii(imageData, ramp, invert) {
+  const { data, width, height } = imageData;
+  const lines = [];
+  for (let row = 0; row < ROWS; row++) {
+    let line = "";
+    for (let col = 0; col < COLS; col++) {
+      const px = Math.floor((col / COLS) * width);
+      const py = Math.floor((row / ROWS) * height);
+      const i = (py * width + px) * 4;
+      const r = invert ? 255 - data[i]   : data[i];
+      const g = invert ? 255 - data[i+1] : data[i+1];
+      const b = invert ? 255 - data[i+2] : data[i+2];
+      line += pixelToChar(r, g, b, ramp);
+    }
+    lines.push(line);
+  }
+  return lines.join("\n");
+}
+
+function App() {
+  const videoRef   = useRef(null);
+  const canvasRef  = useRef(null);
+  const rafRef     = useRef(null);
+  const streamRef  = useRef(null);
+  const frameCount = useRef(0);
+
+  const [started,  setStarted]  = useState(false);
+  const [shots,    setShots]    = useState([]);
+  const [selected, setSelected] = useState(null);
+  const [ramp,     setRamp]     = useState("detail");
+  const [invert,   setInvert]   = useState(false);
+  const [palette,  setPalette]  = useState("green");
+  const [flash,    setFlash]    = useState(false);
+  const [liveAscii,setLiveAscii]= useState("");
+  const [error,    setError]    = useState("");
+
+  const col = PALETTE[palette];
+
+  // inject dynamic styles
+  useEffect(() => {
+    const style = document.createElement("style");
+    style.id = "dyn";
+    document.head.appendChild(style);
+    return () => style.remove();
+  }, []);
+
+  useEffect(() => {
+    const el = document.getElementById("dyn");
+    if (!el) return;
+    el.textContent = `
+      body { background: ${col.bg}; }
+      .ascii-pre {
+        font-family: 'Courier New', monospace;
+        font-size: 5.5px;
+        line-height: 1.15;
+        white-space: pre;
+        color: ${col.fg};
+        text-shadow: 0 0 4px ${col.glow};
+        letter-spacing: 0.05em;
+        margin: 0;
+      }
+      .btn {
+        background: transparent;
+        border: 1px solid ${col.fg};
+        color: ${col.fg};
+        font-family: 'VT323', monospace;
+        font-size: 18px;
+        padding: 4px 14px;
+        cursor: pointer;
+        text-shadow: 0 0 6px ${col.glow};
+        box-shadow: 0 0 6px ${col.dim};
+        transition: all 0.15s;
+        letter-spacing: 1px;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .btn:active { background: ${col.dim}; box-shadow: 0 0 12px ${col.fg}; }
+      .btn.primary { border-width: 2px; font-size: 22px; padding: 8px 28px; box-shadow: 0 0 14px ${col.glow}; }
+      .btn.primary:active { box-shadow: 0 0 28px ${col.glow}; }
+      .btn.danger { border-color: #ff4444; color: #ff4444; text-shadow: 0 0 6px #ff0000; }
+      .btn.danger:active { background: #330000; }
+      .thumb {
+        border: 1px solid ${col.dim};
+        cursor: pointer;
+        padding: 3px;
+        font-family: 'Courier New', monospace;
+        font-size: 2px;
+        line-height: 1.15;
+        white-space: pre;
+        color: ${col.fg};
+        background: ${col.bg};
+        overflow: hidden;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .thumb.active { border-color: ${col.fg}; box-shadow: 0 0 8px ${col.glow}; }
+      select.ctl {
+        background: ${col.bg};
+        border: 1px solid ${col.dim};
+        color: ${col.fg};
+        font-family: 'VT323', monospace;
+        font-size: 16px;
+        padding: 4px 8px;
+        cursor: pointer;
+        outline: none;
+      }
+      .toggle-btn {
+        background: transparent;
+        border: 1px solid ${col.dim};
+        color: ${col.fg};
+        font-family: 'VT323', monospace;
+        font-size: 15px;
+        padding: 4px 10px;
+        cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .toggle-btn.on { border-color: ${col.fg}; background: ${col.dim}; box-shadow: 0 0 8px ${col.glow}; }
+      .scanlines {
+        pointer-events: none;
+        position: fixed; inset: 0;
+        background: repeating-linear-gradient(
+          to bottom, transparent 0px, transparent 3px,
+          rgba(0,0,0,0.18) 3px, rgba(0,0,0,0.18) 4px
+        );
+        z-index: 100;
+      }
+    `;
+  }, [palette]);
+
+  const startCamera = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: CAPTURE_W }, height: { ideal: CAPTURE_H }, facingMode: "environment" },
+        audio: false,
+      });
+      streamRef.current = stream;
+      videoRef.current.srcObject = stream;
+      await videoRef.current.play();
+      setStarted(true);
+      setError("");
+    } catch (e) {
+      setError("Camera denied: " + e.message);
+    }
+  };
+
+  const stopCamera = () => {
+    streamRef.current?.getTracks().forEach(t => t.stop());
+    cancelAnimationFrame(rafRef.current);
+    setStarted(false);
+    setLiveAscii("");
+  };
+
+  useEffect(() => {
+    if (!started) return;
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    const r = ramp === "detail" ? ASCII_RAMP_DETAIL : ASCII_RAMP_SIMPLE;
+    const loop = () => {
+      rafRef.current = requestAnimationFrame(loop);
+      if (!videoRef.current || videoRef.current.readyState < 2) return;
+      ctx.drawImage(videoRef.current, 0, 0, CAPTURE_W, CAPTURE_H);
+      if (frameCount.current++ % 3 === 0) {
+        setLiveAscii(frameToAscii(ctx.getImageData(0, 0, CAPTURE_W, CAPTURE_H), r, invert));
+      }
+    };
+    loop();
+    return () => cancelAnimationFrame(rafRef.current);
+  }, [started, ramp, invert]);
+
+  const captureShot = useCallback(() => {
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(videoRef.current, 0, 0, CAPTURE_W, CAPTURE_H);
+    const r = ramp === "detail" ? ASCII_RAMP_DETAIL : ASCII_RAMP_SIMPLE;
+    const ascii = frameToAscii(ctx.getImageData(0, 0, CAPTURE_W, CAPTURE_H), r, invert);
+    const shot = { id: Date.now(), ascii, ts: new Date().toLocaleTimeString() };
+    setShots(prev => [shot, ...prev]);
+    setSelected(shot);
+    setFlash(true);
+    setTimeout(() => setFlash(false), 180);
+  }, [ramp, invert]);
+
+  useEffect(() => {
+    const h = e => { if (e.code === "Space" && started) { e.preventDefault(); captureShot(); } };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [started, captureShot]);
+
+  const downloadShot = (shot) => {
+    const header = `ASCII CAMERA — ${new Date().toLocaleString()}\n${COLS} cols x ${ROWS} rows\n${"─".repeat(COLS)}\n`;
+    const blob = new Blob([header + shot.ascii], { type: "text/plain" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `ascii_${shot.id}.txt`;
+    a.click();
+  };
+
+  const cornerStyle = (pos) => ({
+    position: "absolute",
+    width: 12, height: 12,
+    borderTop:    pos.includes("top") ? `2px solid ${col.fg}` : "none",
+    borderBottom: pos.includes("bot") ? `2px solid ${col.fg}` : "none",
+    borderLeft:   pos.includes("L")   ? `2px solid ${col.fg}` : "none",
+    borderRight:  pos.includes("R")   ? `2px solid ${col.fg}` : "none",
+    top:    pos.includes("top") ? 4 : "auto",
+    bottom: pos.includes("bot") ? 4 : "auto",
+    left:   pos.includes("L")   ? 4 : "auto",
+    right:  pos.includes("R")   ? 4 : "auto",
+  });
+
+  return (
+    <div style={{ minHeight:"100vh", color:col.fg, fontFamily:"'VT323','Courier New',monospace",
+                  display:"flex", flexDirection:"column", alignItems:"center",
+                  padding:"12px", position:"relative" }}>
+
+      <div className="scanlines" />
+      {flash && <div style={{ position:"fixed", inset:0, background:"white", opacity:0.8, zIndex:200, pointerEvents:"none" }} />}
+
+      <video ref={videoRef} style={{ display:"none" }} width={CAPTURE_W} height={CAPTURE_H} muted playsInline />
+      <canvas ref={canvasRef} width={CAPTURE_W} height={CAPTURE_H} style={{ display:"none" }} />
+
+      {/* Header */}
+      <div style={{ width:"100%", maxWidth:680, marginBottom:10 }}>
+        <div style={{ display:"flex", alignItems:"baseline", gap:12,
+                      borderBottom:`1px solid ${col.dim}`, paddingBottom:6 }}>
+          <span style={{ fontSize:32, textShadow:`0 0 20px ${col.glow}`, letterSpacing:3 }}>▣ ASCII CAM</span>
+          <span style={{ fontSize:14, color:col.dim }}>{COLS}×{ROWS} chars</span>
+          <span style={{ fontSize:13, color:col.dim, marginLeft:"auto" }}>
+            {started
+              ? <span style={{ color:col.fg }}>◉ LIVE</span>
+              : <span style={{ color:"#444" }}>○ OFFLINE</span>}
+          </span>
+        </div>
+      </div>
+
+      <div style={{ width:"100%", maxWidth:680, display:"flex", flexDirection:"column", gap:10 }}>
+
+        {/* Viewfinder */}
+        <div style={{ border:`2px solid ${started ? col.fg : col.dim}`,
+                      boxShadow: started ? `0 0 20px ${col.glow}` : "none",
+                      background:"#000", padding:4, position:"relative",
+                      height:200, overflow:"hidden", transition:"box-shadow 0.3s" }}>
+          {started && liveAscii
+            ? <pre className="ascii-pre">{liveAscii}</pre>
+            : <div style={{ width:"100%", height:"100%", display:"flex",
+                            alignItems:"center", justifyContent:"center",
+                            color:col.dim, fontSize:18, letterSpacing:2 }}>
+                {error || "[ NO SIGNAL ]"}
+              </div>
+          }
+          <div style={cornerStyle("topL")} />
+          <div style={cornerStyle("topR")} />
+          <div style={cornerStyle("botL")} />
+          <div style={cornerStyle("botR")} />
+        </div>
+
+        {/* Controls */}
+        <div style={{ display:"flex", gap:8, alignItems:"center", flexWrap:"wrap" }}>
+          {!started
+            ? <button className="btn primary" onClick={startCamera}>▶ START CAMERA</button>
+            : <>
+                <button className="btn primary" onClick={captureShot}>⊙ CAPTURE</button>
+                <button className="btn" onClick={stopCamera}>■ STOP</button>
+              </>
+          }
+        </div>
+
+        {/* Settings */}
+        <div style={{ display:"flex", gap:8, alignItems:"center", flexWrap:"wrap", fontSize:15 }}>
+          <span style={{ color:col.dim }}>RAMP</span>
+          <select className="ctl" value={ramp} onChange={e => setRamp(e.target.value)}>
+            <option value="detail">DETAIL (70)</option>
+            <option value="simple">SIMPLE (10)</option>
+          </select>
+          <button className={`toggle-btn ${invert ? "on" : ""}`} onClick={() => setInvert(v => !v)}>
+            {invert ? "INV ON" : "INV OFF"}
+          </button>
+          <select className="ctl" value={palette} onChange={e => setPalette(e.target.value)}>
+            <option value="green">PHOSPHOR</option>
+            <option value="amber">AMBER</option>
+            <option value="cyan">CYAN</option>
+            <option value="white">WHITE</option>
+          </select>
+        </div>
+
+        {/* Selected shot detail */}
+        {selected && (
+          <div style={{ border:`1px solid ${col.fg}`, padding:8, boxShadow:`0 0 10px ${col.dim}` }}>
+            <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:6, flexWrap:"wrap" }}>
+              <span style={{ fontSize:13, color:col.dim }}>{selected.ts}</span>
+              <button className="btn" style={{ marginLeft:"auto", fontSize:14, padding:"3px 10px" }}
+                      onClick={() => downloadShot(selected)}>↓ SAVE .TXT</button>
+              <button className="btn danger" style={{ fontSize:14, padding:"3px 10px" }}
+                      onClick={() => { setShots(p => p.filter(s => s.id !== selected.id)); setSelected(null); }}>
+                ✕ DEL
+              </button>
+            </div>
+            <div style={{ overflow:"auto", maxHeight:220, background:"#000", padding:4 }}>
+              <pre className="ascii-pre">{selected.ascii}</pre>
+            </div>
+          </div>
+        )}
+
+        {/* Thumbnails */}
+        {shots.length > 0 && (
+          <div style={{ display:"flex", flexWrap:"wrap", gap:6 }}>
+            {shots.map(shot => (
+              <div key={shot.id}
+                   className={`thumb ${selected?.id === shot.id ? "active" : ""}`}
+                   style={{ width:80, height:55 }}
+                   onClick={() => setSelected(shot)}>
+                {shot.ascii}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {shots.length === 0 && !started && (
+          <div style={{ color:col.dim, fontSize:15, textAlign:"center", padding:16 }}>
+            Press START CAMERA to begin
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
